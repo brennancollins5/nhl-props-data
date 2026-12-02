@@ -1,0 +1,190 @@
+// Builds the NBA page data for the props board (format v:1, sport "nba").
+// Runs on GitHub Actions (Node 20+). Needs env BDL_KEY. Optional SLATE_DATE=YYYY-MM-DD.
+// Keeps a rolling cache of box-score rows in data/nba-logs.json so daily runs only fetch new dates.
+// Writes data/nba-latest.json and data/nba-<date>.json.
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+
+const K = process.env.BDL_KEY;
+if (!K) { console.error('BDL_KEY secret is missing'); process.exit(1); }
+const D = (process.env.SLATE_DATE || '').trim() ||
+  new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+const S = +D.slice(5, 7) >= 9 ? +D.slice(0, 4) : +D.slice(0, 4) - 1;
+const B = 'https://api.balldontlie.io';
+const L = m => console.log(new Date().toISOString().slice(11, 19), m);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const GAP = +(process.env.BDL_GAP_MS || 12600);
+let n = 0, last = 0;
+async function bdl(p) {
+  for (let t = 0; t < 6; t++) {
+    const w = last + GAP - Date.now(); if (w > 0) await sleep(w);
+    last = Date.now(); n++;
+    const r = await fetch(B + p, { headers: { Authorization: K } });
+    if (r.status === 429) { await sleep(15000); continue; }
+    if (!r.ok) throw new Error(p + ' ' + r.status);
+    return r.json();
+  }
+  throw new Error('429 ' + p);
+}
+async function all(p) { let out = [], c = null; do { const j = await bdl(p + (c ? '&cursor=' + c : '')); out = out.concat(j.data); c = j.meta && j.meta.next_cursor; } while (c); return out; }
+const impl = o => o > 0 ? 100 / (o + 100) : -o / (-o + 100);
+const med = a => { const s = [...a].sort((x, y) => x - y); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : null; };
+const mins = s => { if (s == null) return 0; s = String(s); if (s.includes(':')) { const [m, sec] = s.split(':'); return +m + (+sec || 0) / 60; } return +s || 0; };
+const addDays = (d, k) => new Date(Date.parse(d + 'T12:00:00Z') + k * 864e5).toISOString().slice(0, 10);
+
+// ---- 1. Today's games
+const games = (await bdl('/v1/games?dates[]=' + D + '&per_page=100')).data;
+L('games ' + games.length);
+
+// ---- 2. Box-score cache: rows [date, gameId, playerId, team, opp, home, min, pts, reb, ast, fg3m]
+mkdirSync('data', { recursive: true });
+const CP = 'data/nba-logs.json';
+let cache = existsSync(CP) ? JSON.parse(readFileSync(CP, 'utf8')) : null;
+if (!cache || cache.season !== S) cache = { season: S, through: null, rows: [], players: {} };
+const WINDOW = +(process.env.NBA_BACKFILL_DAYS || 21);
+let from = cache.through ? addDays(cache.through, 1) : addDays(D, -WINDOW);
+const to = addDays(D, -1);
+for (let d = from; d <= to; d = addDays(d, 1)) {
+  const st = await all('/v1/stats?dates[]=' + d + '&per_page=100');
+  let k = 0;
+  for (const s of st) {
+    const g = s.game || {}; if (g.postseason) continue;
+    const m = mins(s.min); if (!(m > 0)) continue;
+    const tid = s.team && s.team.id, home = g.home_team_id === tid ? 1 : 0;
+    cache.players[s.player.id] = [s.player.first_name + ' ' + s.player.last_name, s.player.position || ''];
+    cache.rows.push([d, g.id, s.player.id, s.team.abbreviation, null, home, Math.round(m * 10) / 10, s.pts || 0, s.reb || 0, s.ast || 0, s.fg3m || 0, tid, home ? g.visitor_team_id : g.home_team_id]);
+    k++;
+  }
+  cache.through = d;
+  L('stats ' + d + ' rows ' + k);
+}
+// keep at most ~120 days of rows
+const keepFrom = addDays(D, -120);
+cache.rows = cache.rows.filter(r => r[0] >= keepFrom);
+// dedupe by game+player
+{ const seen = new Set(); cache.rows = cache.rows.filter(r => { const k = r[1] + ':' + r[2]; if (seen.has(k)) return false; seen.add(k); return true; }); }
+
+// team id -> abbreviation map from games/stats
+const tAbbr = {};
+games.forEach(g => { tAbbr[g.home_team.id] = g.home_team.abbreviation; tAbbr[g.visitor_team.id] = g.visitor_team.abbreviation; });
+cache.rows.forEach(r => { if (r[11]) tAbbr[r[11]] = r[3]; });
+cache.rows.forEach(r => { r[4] = tAbbr[r[12]] || r[4]; });
+writeFileSync(CP, JSON.stringify(cache));
+
+// ---- 3. Team context from the cached window: points scored/allowed and reb/ast allowed per game
+const teamGames = {};
+for (const r of cache.rows) {
+  const k = r[1] + ':' + r[3];
+  const t = teamGames[k] || (teamGames[k] = { team: r[3], opp: r[4], pts: 0, reb: 0, ast: 0, fg3m: 0 });
+  t.pts += r[7]; t.reb += r[8]; t.ast += r[9]; t.fg3m += r[10];
+}
+const TS = {};
+for (const t of Object.values(teamGames)) {
+  const a = TS[t.team] || (TS[t.team] = { g: 0, pts: 0, reb: 0, ast: 0, ptsA: 0, rebA: 0, astA: 0, gA: 0 });
+  a.g++; a.pts += t.pts; a.reb += t.reb; a.ast += t.ast;
+  const o = TS[t.opp] || (TS[t.opp] = { g: 0, pts: 0, reb: 0, ast: 0, ptsA: 0, rebA: 0, astA: 0, gA: 0 });
+  o.gA++; o.ptsA += t.pts; o.rebA += t.reb; o.astA += t.ast;
+}
+const lgT = { pts: 0, reb: 0, ast: 0, g: 0 };
+Object.values(TS).forEach(a => { lgT.pts += a.pts; lgT.reb += a.reb; lgT.ast += a.ast; lgT.g += a.g; });
+const lg = { pts: lgT.pts / lgT.g, reb: lgT.reb / lgT.g, ast: lgT.ast / lgT.g };
+
+// ---- 4. Rosters for tonight: players who played for the team in the window (latest team wins)
+const playing = new Set(games.flatMap(g => [g.home_team.abbreviation, g.visitor_team.abbreviation]));
+const byP = {};
+for (const r of cache.rows) (byP[r[2]] = byP[r[2]] || []).push(r);
+const roster = [];
+for (const [pid, rows] of Object.entries(byP)) {
+  rows.sort((a, b) => a[0] < b[0] ? 1 : -1);
+  const team = rows[0][3];
+  if (!playing.has(team)) continue;
+  const recent = rows.filter(r => r[0] >= addDays(D, -WINDOW));
+  if (!recent.length) continue;
+  roster.push({ pid: +pid, team, rows: rows.filter(r => r[3] === team).slice(0, 10) });
+}
+L('roster players ' + roster.length);
+
+// ---- 5. Season averages (base) for those players
+const SA = {};
+for (let i = 0; i < roster.length; i += 25) {
+  const ids = roster.slice(i, i + 25).map(p => 'player_ids[]=' + p.pid).join('&');
+  try { const j = await all('/v1/season_averages/general?season=' + S + '&season_type=regular&type=base&' + ids + '&per_page=100'); j.forEach(x => { SA[x.player.id] = x.stats; }); }
+  catch (e) { L('season avg err ' + e); }
+}
+L('season averages ' + Object.keys(SA).length);
+
+// ---- 6. Injuries
+const INJ = {};
+try {
+  const inj = await all('/v1/player_injuries?per_page=100');
+  inj.forEach(x => { INJ[x.player.id] = [x.status, (x.description || '').split('.')[0].slice(0, 140), x.return_date || '']; });
+} catch (e) { L('injuries err ' + e); }
+L('injuries ' + Object.keys(INJ).length);
+
+// ---- 7. Game odds (consensus of pre-game prices)
+let odds = [];
+try { odds = await all('/v2/odds?dates[]=' + D + '&per_page=100'); } catch (e) { L('odds err ' + e); }
+const G = games.map(g => {
+  const st0 = Date.parse(g.datetime || g.status);
+  const os = odds.filter(o => o.game_id === g.id && (!o.updated_at || !st0 || Date.parse(o.updated_at) < st0));
+  const ph = [], tot = [], spr = [];
+  os.forEach(o => {
+    if (o.moneyline_home_odds && o.moneyline_away_odds) { const x = impl(o.moneyline_home_odds), y = impl(o.moneyline_away_odds); ph.push(x / (x + y)); }
+    if (o.total_value) tot.push(+o.total_value);
+    if (o.spread_home_value != null) spr.push(+o.spread_home_value);
+  });
+  return { id: g.id, t: g.datetime, s: g.status_state || '', h: g.home_team.abbreviation, a: g.visitor_team.abbreviation,
+    hn: g.home_team.full_name, an: g.visitor_team.full_name, hs: g.home_team_score || 0, as: g.visitor_team_score || 0,
+    ph: ph.length ? +med(ph).toFixed(3) : null, tot: tot.length ? med(tot) : null, spr: spr.length ? med(spr) : null, nb: os.length };
+});
+L('odds rows ' + odds.length);
+
+// ---- 8. Player props: main over/under line per market, consensus no-margin chance, best prices
+const PT = { points: 'pts', rebounds: 'reb', assists: 'ast', rebounds_assists: 'ra' };
+const PR = {}; let liveDrop = 0, offDrop = 0;
+for (const g of games) {
+  const st0 = Date.parse(g.datetime || g.status);
+  let pp = [];
+  try { pp = (await bdl('/v2/odds/player_props?game_id=' + g.id)).data; } catch (e) { if (String(e).includes(' 401')) throw e; L('props err ' + g.id); }
+  const pre = pp.filter(x => !x.updated_at || !st0 || Date.parse(x.updated_at) < st0); liveDrop += pp.length - pre.length;
+  const by = {};
+  pre.forEach(x => { const k = PT[x.prop_type]; if (!k || !x.market || x.market.type !== 'over_under' || x.market.over_odds == null || x.market.under_odds == null) return; ((by[x.player_id] = by[x.player_id] || {})[k] = by[x.player_id][k] || []).push(x); });
+  for (const [pid, mk] of Object.entries(by)) {
+    for (const [k, arr] of Object.entries(mk)) {
+      const lines = {};
+      arr.forEach(x => { (lines[x.line_value] = lines[x.line_value] || []).push(x); });
+      // main line: most books; ties -> closest to even
+      let best = null;
+      for (const [lv, xs] of Object.entries(lines)) {
+        const fair = xs.map(x => { const a = impl(x.market.over_odds), b = impl(x.market.under_odds); return a / (a + b); });
+        const m = med(fair); const kp = xs.filter((x, i) => Math.abs(fair[i] - m) <= .12); offDrop += xs.length - kp.length;
+        const f = kp.map(x => { const a = impl(x.market.over_odds), b = impl(x.market.under_odds); return a / (a + b); });
+        const sc = kp.length - Math.abs(m - .5);
+        if (!best || sc > best.sc) best = { sc, line: +lv, p: f.reduce((s, v) => s + v, 0) / f.length, oO: Math.max(...kp.map(x => x.market.over_odds)), uO: Math.max(...kp.map(x => x.market.under_odds)), nb: kp.length };
+      }
+      if (best) (PR[pid] = PR[pid] || {})[k] = [best.line, best.oO, best.uO, Math.round(best.p * 1000), best.nb];
+    }
+  }
+  L('props ' + g.id + ' ' + pp.length);
+}
+L('props dropped: live ' + liveDrop + ', off-market ' + offDrop);
+
+// ---- 9. Output
+const players = roster.map(p => {
+  const nm = cache.players[p.pid] || ['?', ''];
+  const sa = SA[p.pid];
+  return {
+    id: p.pid, n: nm[0], t: p.team, pos: nm[1],
+    inj: INJ[p.pid] || null,
+    sa: sa ? [sa.gp || 0, +(sa.min || 0), +(sa.pts || 0), +(sa.reb || 0), +(sa.ast || 0)] : null,
+    g: p.rows.map(r => [r[0], r[4], r[5], r[6], r[7], r[8], r[9]]),
+    pr: PR[p.pid] || {}
+  };
+}).filter(p => p.g.length);
+const teams = {};
+for (const t of playing) { const a = TS[t] || {}; teams[t] = { g: a.g || 0, pts: a.g ? +(a.pts / a.g).toFixed(1) : null, ptsA: a.gA ? +(a.ptsA / a.gA).toFixed(1) : null, rebA: a.gA ? +(a.rebA / a.gA).toFixed(1) : null, astA: a.gA ? +(a.astA / a.gA).toFixed(1) : null }; }
+const out = { v: 1, sport: 'nba', date: D, gen: new Date().toISOString(), season: S, lg: { pts: +lg.pts.toFixed(1), reb: +lg.reb.toFixed(1), ast: +lg.ast.toFixed(1) },
+  games: G, teams, players, meta: { calls: n, liveDrop, offDrop, priced: players.filter(p => Object.keys(p.pr).length).length, window: [addDays(D, -WINDOW), to] } };
+const s = JSON.stringify(out);
+writeFileSync('data/nba-latest.json', s);
+writeFileSync('data/nba-' + D + '.json', s);
+L(`done: ${D} · ${G.length} games · ${players.length} players · ${out.meta.priced} with prop lines · ${n} API calls`);
