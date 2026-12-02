@@ -20,7 +20,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,6 +28,12 @@ jobs:
           node-version: 20
       - name: Build today's slate
         run: node scripts/fetch.mjs
+        env:
+          BDL_KEY: ${{ secrets.BDL_KEY }}
+          SLATE_DATE: ${{ github.event.inputs.date }}
+      - name: Build today's NBA slate
+        continue-on-error: true
+        run: node scripts/nba.mjs
         env:
           BDL_KEY: ${{ secrets.BDL_KEY }}
           SLATE_DATE: ${{ github.event.inputs.date }}
