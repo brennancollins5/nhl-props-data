@@ -2,6 +2,9 @@
 // Runs on GitHub Actions (Node 20+). Needs env BDL_KEY. Optional SLATE_DATE=YYYY-MM-DD.
 // Keeps a rolling cache of box-score rows in data/nba-logs.json so daily runs only fetch new dates.
 // Writes data/nba-latest.json and data/nba-<date>.json.
+// Starters: projected lineups for tonight (players[].ro = [1 in the projected five | 0 not, 'expected'|'confirmed']) and,
+// for recent games, who actually started (box-score rows g[7] = 1 started / 0 bench / null unknown).
+// NBA_REFRESH=1: evening run that only refreshes tonight's lineups and injuries in the existing day file (a few API calls).
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 
 const K = process.env.BDL_KEY;
@@ -31,9 +34,42 @@ const med = a => { const s = [...a].sort((x, y) => x - y); return s.length ? (s.
 const mins = s => { if (s == null) return 0; s = String(s); if (s.includes(':')) { const [m, sec] = s.split(':'); return +m + (+sec || 0) / 60; } return +s || 0; };
 const addDays = (d, k) => new Date(Date.parse(d + 'T12:00:00Z') + k * 864e5).toISOString().slice(0, 10);
 
+// Projected starting fives for tonight, per team abbreviation: { st: 'expected'|'confirmed', ids: Set(player ids) }
+async function getRO(games) {
+  const RO = {};
+  try {
+    const tid = {}; games.forEach(g => { tid[g.home_team.id] = g.home_team.abbreviation; tid[g.visitor_team.id] = g.visitor_team.abbreviation; });
+    const pl = await all('/v1/projected_lineups?dates[]=' + D + '&per_page=100');
+    const best = {};
+    pl.forEach(x => { const k = x.game_id + ':' + x.team_id, b = best[k];
+      if (!b || (x.status === 'confirmed' && b.status !== 'confirmed') || (x.status === b.status && (x.updated_at || '') > (b.updated_at || ''))) best[k] = x; });
+    Object.values(best).forEach(x => { const t = tid[x.team_id], ids = (x.lineup || []).map(e => e.player && e.player.id).filter(Boolean);
+      if (t && ids.length >= 5) RO[t] = { st: x.status === 'confirmed' ? 'confirmed' : 'expected', ids: new Set(ids) }; });
+  } catch (e) { L('projected lineups err ' + e); }
+  L('projected lineups for ' + Object.keys(RO).length + ' teams');
+  return RO;
+}
+async function getINJ() {
+  try { const INJ = {}; (await all('/v1/player_injuries?per_page=100')).forEach(x => { INJ[x.player.id] = [x.status, (x.description || '').split('.')[0].slice(0, 140), x.return_date || '']; }); return INJ; }
+  catch (e) { L('injuries err ' + e); return null; }
+}
+
 // ---- 1. Today's games
 const games = (await bdl('/v1/games?dates[]=' + D + '&per_page=100')).data;
 L('games ' + games.length);
+
+// ---- Evening refresh: update tonight's lineups and injuries in the existing day file, then stop
+if (process.env.NBA_REFRESH === '1') {
+  const f = 'data/nba-' + D + '.json';
+  if (!existsSync(f)) { L('refresh: ' + f + ' not built yet, nothing to do'); process.exit(0); }
+  const out = JSON.parse(readFileSync(f, 'utf8'));
+  const RO = await getRO(games), INJ = await getINJ();
+  out.players.forEach(p => { const r = RO[p.t]; if (r) p.ro = [r.ids.has(p.id) ? 1 : 0, r.st]; if (INJ) p.inj = INJ[p.id] || null; });
+  out.lineupsAt = new Date().toISOString(); out.meta.calls = (out.meta.calls || 0) + n;
+  const s = JSON.stringify(out); writeFileSync('data/nba-latest.json', s); writeFileSync(f, s); writeFileSync('data/.date', D);
+  L(`refresh done: ${D} · lineups for ${Object.keys(RO).length} teams · ${n} API calls`);
+  process.exit(0);
+}
 
 // ---- 2. Box-score cache: rows [date, gameId, playerId, team, opp, home, min, pts, reb, ast, fg3m]
 mkdirSync('data', { recursive: true });
@@ -68,7 +104,27 @@ const tAbbr = {};
 games.forEach(g => { tAbbr[g.home_team.id] = g.home_team.abbreviation; tAbbr[g.visitor_team.id] = g.visitor_team.abbreviation; });
 cache.rows.forEach(r => { if (r[11]) tAbbr[r[11]] = r[3]; });
 cache.rows.forEach(r => { r[4] = tAbbr[r[12]] || r[4]; });
+
+// ---- 2b. Who started each recent game (Lineups endpoint, 2025-26 season on). cache.starters[gameId] = [player ids]; [] = no data
+cache.starters = cache.starters || {};
+{
+  const recentIds = [...new Set(cache.rows.filter(r => r[0] >= addDays(D, -WINDOW) && r[0] < D).map(r => r[1]))];
+  const need = recentIds.filter(id => !(id in cache.starters));
+  const CAP = +(process.env.NBA_LINEUP_CALLS || 40), n0 = n;
+  for (let i = 0; i < need.length && n - n0 < CAP; i += 3) {
+    const ids = need.slice(i, i + 3);
+    try {
+      const ls = await all('/v1/lineups?' + ids.map(id => 'game_ids[]=' + id).join('&') + '&per_page=100');
+      ids.forEach(id => { cache.starters[id] = []; });
+      ls.forEach(x => { if (x.starter && x.player && cache.starters[x.game_id]) cache.starters[x.game_id].push(x.player.id); });
+    } catch (e) { L('lineups err ' + e); break; }
+  }
+  const keep = new Set(cache.rows.map(r => String(r[1])));
+  Object.keys(cache.starters).forEach(k => { if (!keep.has(k)) delete cache.starters[k]; });
+  L('starter history: ' + recentIds.filter(id => (cache.starters[id] || []).length).length + '/' + recentIds.length + ' recent games, ' + (n - n0) + ' calls');
+}
 writeFileSync(CP, JSON.stringify(cache));
+const startFlag = (gid, pid) => { const s = cache.starters[gid]; return s && s.length ? (s.includes(pid) ? 1 : 0) : null; };
 
 // ---- 3. Team context from the cached window: points scored/allowed and reb/ast allowed per game
 const teamGames = {};
@@ -112,13 +168,10 @@ for (let i = 0; i < roster.length; i += 25) {
 }
 L('season averages ' + Object.keys(SA).length);
 
-// ---- 6. Injuries
-const INJ = {};
-try {
-  const inj = await all('/v1/player_injuries?per_page=100');
-  inj.forEach(x => { INJ[x.player.id] = [x.status, (x.description || '').split('.')[0].slice(0, 140), x.return_date || '']; });
-} catch (e) { L('injuries err ' + e); }
+// ---- 6. Injuries and tonight's projected starters
+const INJ = (await getINJ()) || {};
 L('injuries ' + Object.keys(INJ).length);
+const RO = await getRO(games);
 
 // ---- 7. Game odds (consensus of pre-game prices)
 let odds = [];
@@ -175,15 +228,16 @@ const players = roster.map(p => {
   return {
     id: p.pid, n: nm[0], t: p.team, pos: nm[1],
     inj: INJ[p.pid] || null,
+    ro: RO[p.team] ? [RO[p.team].ids.has(p.pid) ? 1 : 0, RO[p.team].st] : null,
     sa: sa ? [sa.gp || 0, +(sa.min || 0), +(sa.pts || 0), +(sa.reb || 0), +(sa.ast || 0)] : null,
-    g: p.rows.map(r => [r[0], r[4], r[5], r[6], r[7], r[8], r[9]]),
+    g: p.rows.map(r => [r[0], r[4], r[5], r[6], r[7], r[8], r[9], startFlag(r[1], p.pid)]),
     pr: PR[p.pid] || {}
   };
 }).filter(p => p.g.length);
 const teams = {};
 for (const t of playing) { const a = TS[t] || {}; teams[t] = { g: a.g || 0, pts: a.g ? +(a.pts / a.g).toFixed(1) : null, ptsA: a.gA ? +(a.ptsA / a.gA).toFixed(1) : null, rebA: a.gA ? +(a.rebA / a.gA).toFixed(1) : null, astA: a.gA ? +(a.astA / a.gA).toFixed(1) : null }; }
 const out = { v: 1, sport: 'nba', date: D, gen: new Date().toISOString(), season: S, lg: { pts: +lg.pts.toFixed(1), reb: +lg.reb.toFixed(1), ast: +lg.ast.toFixed(1) },
-  games: G, teams, players, meta: { calls: n, liveDrop, offDrop, priced: players.filter(p => Object.keys(p.pr).length).length, window: [addDays(D, -WINDOW), to] } };
+  games: G, teams, players, meta: { calls: n, liveDrop, offDrop, priced: players.filter(p => Object.keys(p.pr).length).length, lineups: Object.keys(RO).length, window: [addDays(D, -WINDOW), to] } };
 const s = JSON.stringify(out);
 writeFileSync('data/nba-latest.json', s);
 writeFileSync('data/nba-' + D + '.json', s);
