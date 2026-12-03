@@ -156,11 +156,24 @@ const one = (list) => {
   const kp = v.filter(z => z[1] >= .75 * ref && z[1] <= ref / .75); offDrop += v.length - kp.length;
   return [Math.max(...kp.map(z => z[0])), Math.round(1000 * kp.reduce((s, z) => s + z[1], 0) / kp.length), kp.length];
 };
+// FanDuel's own prices for the parlay builder (vendor "fanduel"): N+ threshold, its price, and its chance
+// (two-way: margin removed; one-way: price chance / 1.07, as for the consensus)
+const isFD = x => /fan\s*duel/i.test(String(x.vendor || x.sportsbook || ''));
+const fdO = x => { const m = x.market || {}; return m.type === 'milestone' ? m.odds : m.over_odds; };
+const fdF = x => { const m = x.market || {}; if (m.type === 'over_under' && m.over_odds != null && m.under_odds != null) { const a = impl(m.over_odds), b = impl(m.under_odds); return a / (a + b); } const o = fdO(x); return o != null ? impl(o) / 1.07 : null; };
+const thr = x => (x.market && x.market.type === 'milestone') ? Math.round(+x.line_value) : Math.floor(+x.line_value) + 1;
+let fdN = 0;
 for (const g of games) {
   const pr = props[g.id] || []; const by = {};
   pr.forEach(x => { const o = bdlToIdx[x.player_id]; if (!o) return; (by[x.player_id + '|' + x.prop_type] = by[x.player_id + '|' + x.prop_type] || []).push(x); });
   Object.entries(by).forEach(([k, arr]) => {
     const o = bdlToIdx[k.split('|')[0]], t = k.split('|')[1];
+    const fd = arr.filter(x => isFD(x) && fdO(x) != null), at = n => { const f = fd.find(x => thr(x) === n); return f ? fdO(f) : 0; };
+    if (fd.length) fdN++;
+    if (t === 'anytime_goal') { if (fd[0]) o.fdG = fdO(fd[0]); }
+    else if (t === 'points') { o.fdP = at(1); o.fd2 = at(2); }
+    else if (t === 'assists') o.fdA = at(1);
+    else if (t === 'shots_on_goal') { let b = null; fd.forEach(x => { const f = fdF(x); if (f != null && (!b || Math.abs(f - .5) < Math.abs(b[2] - .5))) b = [thr(x), fdO(x), f]; }); if (b) o.fdS = [b[0], b[1], Math.round(b[2] * 1000)]; }
     if (t === 'anytime_goal') { const r = one(arr); if (r) o.agB = r; }
     else if (t === 'points' || t === 'assists') {
       const r = one(arr.filter(x => +x.line_value === 0.5 || (x.market && x.market.type === 'milestone' && +x.line_value <= 1))); if (r) o[t === 'points' ? 'ptB' : 'asB'] = r;
@@ -173,15 +186,16 @@ for (const g of games) {
     }
   });
 }
-L('props parsed; props dropped: live ' + liveDrop + ', off-market ' + offDrop);
-const cols = 'name,team,pos,line,pp,gp,g,a,sog,toi,n10,g10,a10,s10,toi10,form,agO,agF,ptO,ptF,asO,asF,sgL,sgO,sgF,ppt,p2O,p2F';
+L('props parsed; props dropped: live ' + liveDrop + ', off-market ' + offDrop + '; FanDuel player-markets ' + fdN);
+const cols = 'name,team,pos,line,pp,gp,g,a,sog,toi,n10,g10,a10,s10,toi10,form,agO,agF,ptO,ptF,asO,asF,sgL,sgO,sgF,ppt,p2O,p2F,fdG,fdP,fdA,fd2,fdSK,fdSO,fdSF';
 const rows = P.map(p => [p.name, p.ab, p.pos, p.line, p.pp || 0, p.gp, p.g, p.a, p.sog, p.toi, p.n10 || 0, p.g10 || 0, p.a10 || 0, p.s10 || 0, p.toi10 || p.toi, p.f || '',
-  p.agB ? p.agB[0] : 0, p.agB ? p.agB[1] : 0, p.ptB ? p.ptB[0] : 0, p.ptB ? p.ptB[1] : 0, p.asB ? p.asB[0] : 0, p.asB ? p.asB[1] : 0, p.sgB ? p.sgB[0] : 0, p.sgB ? p.sgB[1] : 0, p.sgB ? p.sgB[2] : 0, p.ppt || 0, p.p2B ? p.p2B[0] : 0, p.p2B ? p.p2B[1] : 0]);
+  p.agB ? p.agB[0] : 0, p.agB ? p.agB[1] : 0, p.ptB ? p.ptB[0] : 0, p.ptB ? p.ptB[1] : 0, p.asB ? p.asB[0] : 0, p.asB ? p.asB[1] : 0, p.sgB ? p.sgB[0] : 0, p.sgB ? p.sgB[1] : 0, p.sgB ? p.sgB[2] : 0, p.ppt || 0, p.p2B ? p.p2B[0] : 0, p.p2B ? p.p2B[1] : 0,
+  p.fdG || 0, p.fdP || 0, p.fdA || 0, p.fd2 || 0, p.fdS ? p.fdS[0] : 0, p.fdS ? p.fdS[1] : 0, p.fdS ? p.fdS[2] : 0]);
 const pri = {};
 ['F', 'D'].forEach(k => { const a = P.filter(p => (p.pos === 'D') === (k === 'D')), gp = a.reduce((s, p) => s + p.gp, 0) || 1; pri[k] = [+(a.reduce((s, p) => s + p.g, 0) / gp).toFixed(4), +(a.reduce((s, p) => s + p.a, 0) / gp).toFixed(4), +(a.reduce((s, p) => s + p.sog, 0) / gp).toFixed(3)]; });
 const tOut = {}; abs.forEach(ab => { if (T[ab]) tOut[ab] = T[ab]; });
 const out = { v: 2, date: D, gen: new Date().toISOString(), lg: { gpg: +lg.gpg.toFixed(3), spg: +lg.spg.toFixed(2), sv: +lg.sv.toFixed(3), pri }, games: G, teams: tOut, cols, players: rows,
-  meta: { calls: n, liveDrop, offDrop, priced: P.filter(p => p.agB || p.ptB || p.sgB).length } };
+  meta: { calls: n, liveDrop, offDrop, priced: P.filter(p => p.agB || p.ptB || p.sgB).length, fanduel: P.filter(p => p.fdG || p.fdP || p.fdA || p.fd2 || p.fdS).length } };
 mkdirSync('data', { recursive: true });
 const s = JSON.stringify(out);
 writeFileSync('data/latest.json', s);

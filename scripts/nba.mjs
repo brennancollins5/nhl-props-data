@@ -228,7 +228,9 @@ L('odds rows ' + odds.length);
 
 // ---- 8. Player props: main over/under line per market, consensus no-margin chance, best prices
 const PT = { points: 'pts', rebounds: 'reb', assists: 'ast', rebounds_assists: 'ra' };
-const PR = {}; let liveDrop = 0, offDrop = 0;
+const PR = {}, FD = {}; let liveDrop = 0, offDrop = 0;
+// FanDuel's own line per market for the parlay builder: [line, over, under, no-margin over chance x1000], closest to even
+const isFD = x => /fan\s*duel/i.test(String(x.vendor || x.sportsbook || ''));
 for (const g of games) {
   const st0 = Date.parse(g.datetime || g.status);
   let pp = [];
@@ -238,6 +240,9 @@ for (const g of games) {
   pre.forEach(x => { const k = PT[x.prop_type]; if (!k || !x.market || x.market.type !== 'over_under' || x.market.over_odds == null || x.market.under_odds == null) return; ((by[x.player_id] = by[x.player_id] || {})[k] = by[x.player_id][k] || []).push(x); });
   for (const [pid, mk] of Object.entries(by)) {
     for (const [k, arr] of Object.entries(mk)) {
+      const fx = arr.filter(isFD).map(x => { const a = impl(x.market.over_odds), b = impl(x.market.under_odds); return [+x.line_value, x.market.over_odds, x.market.under_odds, a / (a + b)]; })
+        .sort((a, b) => Math.abs(a[3] - .5) - Math.abs(b[3] - .5));
+      if (fx.length) (FD[pid] = FD[pid] || {})[k] = [fx[0][0], fx[0][1], fx[0][2], Math.round(fx[0][3] * 1000)];
       const lines = {};
       arr.forEach(x => { (lines[x.line_value] = lines[x.line_value] || []).push(x); });
       // main line: most books; ties -> closest to even
@@ -266,13 +271,14 @@ const players = roster.map(p => {
     ro: RO[p.team] ? [RO[p.team].ids.has(p.pid) ? 1 : 0, RO[p.team].st] : null,
     sa: sa ? [sa.gp || 0, +(sa.min || 0), +(sa.pts || 0), +(sa.reb || 0), +(sa.ast || 0)] : null,
     g: p.rows.map(r => [r[0], r[4], r[5], r[6], r[7], r[8], r[9], startFlag(r[1], p.pid)]),
-    pr: PR[p.pid] || {}
+    pr: PR[p.pid] || {},
+    fd: FD[p.pid] || {}
   };
 }).filter(p => p.g.length);
 const teams = {};
 for (const t of playing) { const a = TS[t] || {}; teams[t] = { g: a.g || 0, pts: a.g ? +(a.pts / a.g).toFixed(1) : null, ptsA: a.gA ? +(a.ptsA / a.gA).toFixed(1) : null, rebA: a.gA ? +(a.rebA / a.gA).toFixed(1) : null, astA: a.gA ? +(a.astA / a.gA).toFixed(1) : null }; if (WW[t]) teams[t].ww = WW[t]; }
 const out = { v: 1, sport: 'nba', date: D, gen: new Date().toISOString(), season: S, lg: { pts: +lg.pts.toFixed(1), reb: +lg.reb.toFixed(1), ast: +lg.ast.toFixed(1) },
-  games: G, teams, players, meta: { calls: n, liveDrop, offDrop, priced: players.filter(p => Object.keys(p.pr).length).length, lineups: Object.keys(RO).length, window: [addDays(D, -WINDOW), to] } };
+  games: G, teams, players, meta: { calls: n, liveDrop, offDrop, priced: players.filter(p => Object.keys(p.pr).length).length, fanduel: players.filter(p => Object.keys(p.fd).length).length, lineups: Object.keys(RO).length, window: [addDays(D, -WINDOW), to] } };
 const s = JSON.stringify(out);
 writeFileSync('data/nba-latest.json', s);
 writeFileSync('data/nba-' + D + '.json', s);
