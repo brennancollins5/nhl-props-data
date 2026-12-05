@@ -4,6 +4,8 @@ on:
   schedule:
     # 18:30 UTC = 1:30 PM Eastern (standard time), 2:30 PM in daylight time. GitHub may start scheduled runs a little late.
     - cron: '30 18 * * *'
+    # 15:00 UTC = 10:00 AM Eastern (standard time): early build so afternoon games (1 PM weekend and holiday starts) get a pre-game board.
+    - cron: '0 15 * * *'
     # 23:15 UTC = 6:15 PM Eastern (standard time): NBA lineups + injuries refresh before the 7 PM tips (a few API calls).
     - cron: '15 23 * * *'
   workflow_dispatch:
@@ -34,6 +36,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - name: Grade finished slates
+        if: github.event.schedule != '15 23 * * *' && github.event.inputs.mode != 'nba-lineups'
+        continue-on-error: true
+        run: node scripts/grade.mjs
       - name: Build today's slate
         if: github.event.schedule != '15 23 * * *' && github.event.inputs.mode != 'nba-lineups'
         run: node scripts/fetch.mjs
