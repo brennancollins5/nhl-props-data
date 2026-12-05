@@ -1,8 +1,8 @@
 // Builds the NHL Props Board data file (format v:2) for one slate date.
 // Runs on GitHub Actions (Node 20+). Needs env BDL_KEY (Balldontlie API key).
 // Optional env SLATE_DATE=YYYY-MM-DD (default: today in America/New_York).
-// Writes data/latest.json and data/<date>.json.
-import { writeFileSync, mkdirSync } from 'node:fs';
+// Writes data/latest.json and data/<date>.json. Games that have started keep today's earlier pre-game snapshot (see below).
+import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 
 const K = process.env.BDL_KEY;
 if (!K) { console.error('BDL_KEY secret is missing'); process.exit(1); }
@@ -187,15 +187,36 @@ for (const g of games) {
   });
 }
 L('props parsed; props dropped: live ' + liveDrop + ', off-market ' + offDrop + '; FanDuel player-markets ' + fdN);
-const cols = 'name,team,pos,line,pp,gp,g,a,sog,toi,n10,g10,a10,s10,toi10,form,agO,agF,ptO,ptF,asO,asF,sgL,sgO,sgF,ppt,p2O,p2F,fdG,fdP,fdA,fd2,fdSK,fdSO,fdSF';
+const cols = 'name,team,pos,line,pp,gp,g,a,sog,toi,n10,g10,a10,s10,toi10,form,agO,agF,ptO,ptF,asO,asF,sgL,sgO,sgF,ppt,p2O,p2F,fdG,fdP,fdA,fd2,fdSK,fdSO,fdSF,nid';
 const rows = P.map(p => [p.name, p.ab, p.pos, p.line, p.pp || 0, p.gp, p.g, p.a, p.sog, p.toi, p.n10 || 0, p.g10 || 0, p.a10 || 0, p.s10 || 0, p.toi10 || p.toi, p.f || '',
   p.agB ? p.agB[0] : 0, p.agB ? p.agB[1] : 0, p.ptB ? p.ptB[0] : 0, p.ptB ? p.ptB[1] : 0, p.asB ? p.asB[0] : 0, p.asB ? p.asB[1] : 0, p.sgB ? p.sgB[0] : 0, p.sgB ? p.sgB[1] : 0, p.sgB ? p.sgB[2] : 0, p.ppt || 0, p.p2B ? p.p2B[0] : 0, p.p2B ? p.p2B[1] : 0,
-  p.fdG || 0, p.fdP || 0, p.fdA || 0, p.fd2 || 0, p.fdS ? p.fdS[0] : 0, p.fdS ? p.fdS[1] : 0, p.fdS ? p.fdS[2] : 0]);
+  p.fdG || 0, p.fdP || 0, p.fdA || 0, p.fd2 || 0, p.fdS ? p.fdS[0] : 0, p.fdS ? p.fdS[1] : 0, p.fdS ? p.fdS[2] : 0, p.nid || 0]);
 const pri = {};
 ['F', 'D'].forEach(k => { const a = P.filter(p => (p.pos === 'D') === (k === 'D')), gp = a.reduce((s, p) => s + p.gp, 0) || 1; pri[k] = [+(a.reduce((s, p) => s + p.g, 0) / gp).toFixed(4), +(a.reduce((s, p) => s + p.a, 0) / gp).toFixed(4), +(a.reduce((s, p) => s + p.sog, 0) / gp).toFixed(3)]; });
 const tOut = {}; abs.forEach(ab => { if (T[ab]) tOut[ab] = T[ab]; });
 const out = { v: 2, date: D, gen: new Date().toISOString(), lg: { gpg: +lg.gpg.toFixed(3), spg: +lg.spg.toFixed(2), sv: +lg.sv.toFixed(3), pri }, games: G, teams: tOut, cols, players: rows,
   meta: { calls: n, liveDrop, offDrop, priced: P.filter(p => p.agB || p.ptB || p.sgB).length, fanduel: P.filter(p => p.fdG || p.fdP || p.fdA || p.fd2 || p.fdS).length } };
+// Lock games that have started to today's earlier pre-game snapshot: after puck drop the game odds turn live while prop
+// prices stop at puck drop, which fakes big edges, and the board's order would reshuffle mid-game. Score and status still update;
+// lk = 1 marks a snapshot taken before puck drop (grade.mjs only grades those).
+try {
+  const prev = JSON.parse(readFileSync('data/' + D + '.json', 'utf8'));
+  if (prev.v === 2 && prev.date === D) {
+    const pc = prev.cols.split(','), nc = cols.split(','), pT = pc.indexOf('team'), locked = [];
+    const remap = r => nc.map(c => { const j = pc.indexOf(c); return j < 0 ? 0 : r[j]; });
+    out.games = out.games.map(g => {
+      const o = prev.games.find(x => x.id === g.id);
+      if (!o || (g.s === 'scheduled' && Date.parse(g.t) > Date.now())) return g;
+      locked.push(g.a + '@' + g.h); const tm = [g.h, g.a];
+      out.players = out.players.filter(r => !tm.includes(r[1])).concat(prev.players.filter(r => tm.includes(r[pT])).map(remap));
+      tm.forEach(t => { if (prev.teams[t]) out.teams[t] = prev.teams[t]; });
+      return { ...o, s: g.s, hs: g.hs, as: g.as, lk: o.s === 'scheduled' || o.lk ? 1 : 0 };
+    });
+    if (locked.length) { out.meta.locked = locked; L('kept the pre-game snapshot for started games: ' + locked.join(', ')); }
+  }
+} catch (e) { /* first run of the day */ }
+// running grading totals from grade.mjs, shown in the board's Track record
+try { out.track = JSON.parse(readFileSync('data/track.json', 'utf8')); } catch (e) { }
 mkdirSync('data', { recursive: true });
 const s = JSON.stringify(out);
 writeFileSync('data/latest.json', s);
