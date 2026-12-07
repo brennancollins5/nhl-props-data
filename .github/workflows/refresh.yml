@@ -6,8 +6,9 @@ on:
     - cron: '30 18 * * *'
     # 15:00 UTC = 10:00 AM Eastern (standard time): early build so afternoon games (1 PM weekend and holiday starts) get a pre-game board.
     - cron: '0 15 * * *'
-    # 23:15 UTC = 6:15 PM Eastern (standard time): NBA lineups + injuries refresh before the 7 PM tips (a few API calls).
-    - cron: '15 23 * * *'
+    # 22:30 UTC = 5:30 PM Eastern (standard time): NBA lineups + injuries refresh (a few API calls). Moved from 6:15 PM on Dec 7:
+    # GitHub often starts scheduled runs late, and the 6:15 run landed after the 7 PM tips on Dec 2, 3 and 4.
+    - cron: '30 22 * * *'
   workflow_dispatch:
     inputs:
       date:
@@ -37,24 +38,24 @@ jobs:
         with:
           node-version: 20
       - name: Grade finished slates
-        if: github.event.schedule != '15 23 * * *' && github.event.inputs.mode != 'nba-lineups'
+        if: github.event.schedule != '30 22 * * *' && github.event.inputs.mode != 'nba-lineups'
         continue-on-error: true
         run: node scripts/grade.mjs
       - name: Build today's slate
-        if: github.event.schedule != '15 23 * * *' && github.event.inputs.mode != 'nba-lineups'
+        if: github.event.schedule != '30 22 * * *' && github.event.inputs.mode != 'nba-lineups'
         run: node scripts/fetch.mjs
         env:
           BDL_KEY: ${{ secrets.BDL_KEY }}
           SLATE_DATE: ${{ github.event.inputs.date }}
       - name: Build today's NBA slate
-        if: github.event.schedule != '15 23 * * *' && github.event.inputs.mode != 'nba-lineups'
+        if: github.event.schedule != '30 22 * * *' && github.event.inputs.mode != 'nba-lineups'
         continue-on-error: true
         run: node scripts/nba.mjs
         env:
           BDL_KEY: ${{ secrets.BDL_KEY }}
           SLATE_DATE: ${{ github.event.inputs.date }}
       - name: Refresh tonight's NBA lineups and injuries
-        if: github.event.schedule == '15 23 * * *' || github.event.inputs.mode == 'nba-lineups'
+        if: github.event.schedule == '30 22 * * *' || github.event.inputs.mode == 'nba-lineups'
         continue-on-error: true
         run: node scripts/nba.mjs
         env:
