@@ -67,9 +67,11 @@ for (const ab of abs) {
   const lu = LU[ab]; let slots = [];
   if (lu) { (lu.forwards || []).slice(0, 4).forEach((ln, i) => ln.forEach(x => slots.push([x, 'L' + (i + 1)]))); (lu.defense || []).slice(0, 3).forEach((ln, i) => ln.forEach(x => slots.push([x, 'D' + (i + 1)]))); }
   else {
+    // no projected lineup yet: take a wider pool by ice time; after the game logs load, keep the skaters who dressed in the team's
+    // most recent game (see below). Season ice-time leaders alone kept injured players: about 1 in 5 of those 18 sat (Nov 28-Dec 6)
     const sk = c.skaters.filter(p => p.gamesPlayed >= 3).sort((a, b) => b.avgTimeOnIcePerGame - a.avgTimeOnIcePerGame);
-    sk.filter(p => p.positionCode !== 'D').slice(0, 12).forEach(p => slots.push([{ id: null, full_name: p.firstName.default + ' ' + p.lastName.default }, '']));
-    sk.filter(p => p.positionCode === 'D').slice(0, 6).forEach(p => slots.push([{ id: null, full_name: p.firstName.default + ' ' + p.lastName.default }, '']));
+    sk.filter(p => p.positionCode !== 'D').slice(0, 18).forEach(p => slots.push([{ id: null, full_name: p.firstName.default + ' ' + p.lastName.default }, '']));
+    sk.filter(p => p.positionCode === 'D').slice(0, 9).forEach(p => slots.push([{ id: null, full_name: p.firstName.default + ' ' + p.lastName.default }, '']));
   }
   teamPl[ab] = [];
   for (const [x, tag] of slots) {
@@ -91,10 +93,23 @@ await pool(P, 8, async p => {
   const j = await J('https://api-web.nhle.com/v1/player/' + p.nid + '/game-log/' + SS + '/2'); const gl = (j.gameLog || []); const l = gl.slice(0, 10);
   p.n10 = l.length; p.g10 = l.reduce((s, x) => s + x.goals, 0); p.a10 = l.reduce((s, x) => s + x.assists, 0); p.s10 = l.reduce((s, x) => s + x.shots, 0);
   p.toi10 = l.length ? Math.round(l.reduce((s, x) => { const q = x.toi.split(':'); return s + (+q[0]) * 60 + (+q[1]); }, 0) / l.length) : p.toi;
-  p.f = l.slice().reverse().map(x => (x.goals > 0 ? 'g' : x.assists > 0 ? 'a' : '-')).join(''); p.lastGame = gl[0] && gl[0].gameId;
+  p.f = l.slice().reverse().map(x => (x.goals > 0 ? 'g' : x.assists > 0 ? 'a' : '-')).join(''); p.lastGame = gl[0] && gl[0].gameId; p.lastDate = gl[0] && gl[0].gameDate;
   const pv = gl.find(x => x.gameDate < D); p.prev = pv ? pv.gameDate : null;
 });
 L('logs');
+// Teams without a projected lineup: 12 forwards and 6 defencemen from those who dressed in the team's latest game (by ice time),
+// topped up by ice time only if that game has fewer. Skaters who missed it (usually injured or scratched) drop off the board.
+for (const ab of abs) {
+  if (!T[ab] || T[ab].lu || !teamPl[ab] || !teamPl[ab].length) continue;
+  const pl = teamPl[ab], last = pl.reduce((m, p) => p.lastDate && p.lastDate < D && p.lastDate > m ? p.lastDate : m, '');
+  const pick = (grp, n) => { const a = pl.filter(p => (p.pos === 'D') === (grp === 'D')), byT = (x, y) => y.toi - x.toi;
+    const dressed = a.filter(p => last && p.lastDate === last).sort(byT), rest = a.filter(p => !dressed.includes(p)).sort(byT);
+    return [...dressed, ...rest].slice(0, n); };
+  const keep = new Set([...pick('F', 12), ...pick('D', 6)]), drop = pl.filter(p => !keep.has(p));
+  drop.forEach(p => { P.splice(P.indexOf(p), 1); if (p.bid) delete bdlToIdx[p.bid]; });
+  teamPl[ab] = pl.filter(p => keep.has(p));
+  if (drop.some(p => p.lastDate !== last)) L(ab + ': no lineup, dropped ' + drop.filter(p => p.lastDate !== last).map(p => p.name).join(', ') + ' (not in last game)');
+}
 // Back-to-back: most of a team's listed skaters played yesterday.
 const Y = new Date(Date.parse(D + 'T12:00:00Z') - 864e5).toISOString().slice(0, 10);
 abs.forEach(ab => { const pl = teamPl[ab] || []; if (T[ab]) T[ab].b2b = pl.length && pl.filter(p => p.prev === Y).length * 2 > pl.length ? 1 : 0; });

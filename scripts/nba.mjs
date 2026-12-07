@@ -4,7 +4,8 @@
 // Writes data/nba-latest.json and data/nba-<date>.json.
 // Starters: projected lineups for tonight (players[].ro = [1 in the projected five | 0 not, 'expected'|'confirmed']) and,
 // for recent games, who actually started (box-score rows g[7] = 1 started / 0 bench / null unknown).
-// NBA_REFRESH=1: evening run that only refreshes tonight's lineups and injuries in the existing day file (a few API calls).
+// NBA_REFRESH=1: evening run that only refreshes tonight's lineups and injuries in the existing day file (a few API calls);
+// it first saves the midday version as data/nba-<date>-pre.json. Full runs also grade finished slates (scripts/grade-nba.mjs).
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 
 const K = process.env.BDL_KEY;
@@ -62,7 +63,9 @@ L('games ' + games.length);
 if (process.env.NBA_REFRESH === '1') {
   const f = 'data/nba-' + D + '.json';
   if (!existsSync(f)) { L('refresh: ' + f + ' not built yet, nothing to do'); process.exit(0); }
-  const out = JSON.parse(readFileSync(f, 'utf8'));
+  const raw = readFileSync(f, 'utf8'), out = JSON.parse(raw);
+  // keep the midday board as it was before this refresh, so games that tip before the refresh lands can be graded on it
+  const pf = 'data/nba-' + D + '-pre.json'; if (!existsSync(pf)) writeFileSync(pf, raw);
   const RO = await getRO(games), INJ = await getINJ();
   out.players.forEach(p => { const r = RO[p.t]; if (r) p.ro = [r.ids.has(p.id) ? 1 : 0, r.st]; if (INJ) p.inj = INJ[p.id] || null; });
   out.lineupsAt = new Date().toISOString(); out.meta.calls = (out.meta.calls || 0) + n;
@@ -124,6 +127,11 @@ cache.starters = cache.starters || {};
   L('starter history: ' + recentIds.filter(id => (cache.starters[id] || []).length).length + '/' + recentIds.length + ' recent games, ' + (n - n0) + ' calls');
 }
 writeFileSync(CP, JSON.stringify(cache));
+
+// ---- 2c. Grade finished slates against their box scores (scripts/grade-nba.mjs); the running record goes into today's file
+let TRACK = null;
+try { TRACK = (await import('./grade-nba.mjs')).gradeNBA(cache, D, L); }
+catch (e) { L('NBA grading failed: ' + e.message); try { TRACK = JSON.parse(readFileSync('data/nba-track.json', 'utf8')); } catch (e2) { } }
 const startFlag = (gid, pid) => { const s = cache.starters[gid]; return s && s.length ? (s.includes(pid) ? 1 : 0) : null; };
 
 // ---- 3. Team context from the cached window: points scored/allowed and reb/ast allowed per game
@@ -278,7 +286,7 @@ const players = roster.map(p => {
 const teams = {};
 for (const t of playing) { const a = TS[t] || {}; teams[t] = { g: a.g || 0, pts: a.g ? +(a.pts / a.g).toFixed(1) : null, ptsA: a.gA ? +(a.ptsA / a.gA).toFixed(1) : null, rebA: a.gA ? +(a.rebA / a.gA).toFixed(1) : null, astA: a.gA ? +(a.astA / a.gA).toFixed(1) : null }; if (WW[t]) teams[t].ww = WW[t]; }
 const out = { v: 1, sport: 'nba', date: D, gen: new Date().toISOString(), season: S, lg: { pts: +lg.pts.toFixed(1), reb: +lg.reb.toFixed(1), ast: +lg.ast.toFixed(1) },
-  games: G, teams, players, meta: { calls: n, liveDrop, offDrop, priced: players.filter(p => Object.keys(p.pr).length).length, fanduel: players.filter(p => Object.keys(p.fd).length).length, lineups: Object.keys(RO).length, window: [addDays(D, -WINDOW), to] } };
+  games: G, teams, players, track: TRACK, meta: { calls: n, liveDrop, offDrop, priced: players.filter(p => Object.keys(p.pr).length).length, fanduel: players.filter(p => Object.keys(p.fd).length).length, lineups: Object.keys(RO).length, window: [addDays(D, -WINDOW), to] } };
 const s = JSON.stringify(out);
 writeFileSync('data/nba-latest.json', s);
 writeFileSync('data/nba-' + D + '.json', s);
