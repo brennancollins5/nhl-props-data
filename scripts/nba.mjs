@@ -55,6 +55,24 @@ async function getINJ() {
   catch (e) { L('injuries err ' + e); return null; }
 }
 
+// Returning players: someone who hasn't played in the last WINDOW days (injury, rest) but is in tonight's projected lineup or
+// has prop lines posted. Without this, the board left out Stephen Curry on Dec 7 (back from nine games out, scored 47) and
+// handed his shots to Podziemski and Lendeborg, whose overs it then tagged as Value. rows = cached box-score rows, newest first.
+function lateRows(cache, pid, teams) {
+  const rows = cache.rows.filter(r => r[2] === pid).sort((a, b) => a[0] < b[0] ? 1 : -1);
+  if (!rows.length || !teams.has(rows[0][3])) return null;
+  return { pid, team: rows[0][3], rows: rows.filter(r => r[3] === rows[0][3]).slice(0, 10), ret: 1 };
+}
+async function seasonAvgs(ids) {
+  const SA = {};
+  for (let i = 0; i < ids.length; i += 25) {
+    const q = ids.slice(i, i + 25).map(id => 'player_ids[]=' + id).join('&');
+    try { (await all('/v1/season_averages/general?season=' + S + '&season_type=regular&type=base&' + q + '&per_page=100')).forEach(x => { SA[x.player.id] = x.stats; }); }
+    catch (e) { L('season avg err ' + e); }
+  }
+  return SA;
+}
+
 // ---- 1. Today's games
 const games = (await bdl('/v1/games?dates[]=' + D + '&per_page=100')).data;
 L('games ' + games.length);
@@ -68,6 +86,20 @@ if (process.env.NBA_REFRESH === '1') {
   const pf = 'data/nba-' + D + '-pre.json'; if (!existsSync(pf)) writeFileSync(pf, raw);
   const RO = await getRO(games), INJ = await getINJ();
   out.players.forEach(p => { const r = RO[p.t]; if (r) p.ro = [r.ids.has(p.id) ? 1 : 0, r.st]; if (INJ) p.inj = INJ[p.id] || null; });
+  // a projected starter who isn't in the midday file (back from a long absence): add him from the box-score cache
+  try {
+    const cache = JSON.parse(readFileSync('data/nba-logs.json', 'utf8')), have = new Set(out.players.map(p => p.id));
+    const teams = new Set(games.flatMap(g => [g.home_team.abbreviation, g.visitor_team.abbreviation]));
+    const add = Object.entries(RO).flatMap(([t, r]) => [...r.ids].filter(id => !have.has(id)).map(id => lateRows(cache, id, teams)).filter(x => x && x.team === t));
+    if (add.length) {
+      const SA = await seasonAvgs(add.map(x => x.pid)), sf = (gid, pid) => { const s = (cache.starters || {})[gid]; return s && s.length ? (s.includes(pid) ? 1 : 0) : null; };
+      add.forEach(x => { const nm = cache.players[x.pid] || ['?', ''], sa = SA[x.pid], r = RO[x.team];
+        out.players.push({ id: x.pid, n: nm[0], t: x.team, pos: nm[1], inj: INJ ? INJ[x.pid] || null : null, ro: [1, r.st], ret: 1,
+          sa: sa ? [sa.gp || 0, +(sa.min || 0), +(sa.pts || 0), +(sa.reb || 0), +(sa.ast || 0)] : null,
+          g: x.rows.map(q => [q[0], q[4], q[5], q[6], q[7], q[8], q[9], sf(q[1], x.pid)]), pr: {}, fd: {} }); });
+      L('refresh: added returning starters ' + add.map(x => (cache.players[x.pid] || ['?'])[0]).join(', '));
+    }
+  } catch (e) { L('refresh: returning-player check failed ' + e.message); }
   out.lineupsAt = new Date().toISOString(); out.meta.calls = (out.meta.calls || 0) + n;
   const s = JSON.stringify(out); writeFileSync('data/nba-latest.json', s); writeFileSync(f, s); writeFileSync('data/.date', D);
   L(`refresh done: ${D} · lineups for ${Object.keys(RO).length} teams · ${n} API calls`);
@@ -269,6 +301,14 @@ for (const g of games) {
 }
 L('props dropped: live ' + liveDrop + ', off-market ' + offDrop);
 
+// ---- 8b. Returning players (see lateRows): in tonight's projected lineup or with prop lines, but no game in the window
+{
+  const have = new Set(roster.map(p => p.pid)), want = new Set([...Object.keys(PR).map(Number), ...Object.values(RO).flatMap(r => [...r.ids])]);
+  const add = [...want].filter(id => !have.has(id)).map(id => lateRows(cache, id, playing)).filter(Boolean);
+  if (add.length) { Object.assign(SA, await seasonAvgs(add.map(x => x.pid))); roster.push(...add); }
+  L('returning players added: ' + (add.map(x => (cache.players[x.pid] || ['?'])[0]).join(', ') || 'none'));
+}
+
 // ---- 9. Output
 const players = roster.map(p => {
   const nm = cache.players[p.pid] || ['?', ''];
@@ -280,7 +320,8 @@ const players = roster.map(p => {
     sa: sa ? [sa.gp || 0, +(sa.min || 0), +(sa.pts || 0), +(sa.reb || 0), +(sa.ast || 0)] : null,
     g: p.rows.map(r => [r[0], r[4], r[5], r[6], r[7], r[8], r[9], startFlag(r[1], p.pid)]),
     pr: PR[p.pid] || {},
-    fd: FD[p.pid] || {}
+    fd: FD[p.pid] || {},
+    ...(p.ret ? { ret: 1 } : {})
   };
 }).filter(p => p.g.length);
 const teams = {};

@@ -30,17 +30,20 @@ function model(d){
   const P=d.players.map(p=>{const G=gm[p.t]||{},g=G.g||{},tm=d.teams[p.t]||{},to=d.teams[G.opp]||{};
     const gs=p.g||[],L5=gs.slice(0,5),sa=p.sa&&p.sa[0]>0&&p.sa[1]>0?p.sa:null;
     const mL5=avg(L5.map(x=>x[3])),mL10=avg(gs.map(x=>x[3])),mS=sa?sa[1]:mL10;
-    const mExp=sa&&sa[0]>=5?.45*mL5+.25*mL10+.30*mS:.6*mL5+.4*mL10;
+    let mExp=sa&&sa[0]>=5?.45*mL5+.25*mL10+.30*mS:.6*mL5+.4*mL10;
     let st=p.inj?p.inj[0]:'';if(/^Available/i.test(st))st='';
     const out=/^(Out|Suspension)$/i.test(st),w=W(st);
     const td=tdates[p.t]||[],lastG=gs.length?gs[0][0]:'';
-    const act=!gs.length?0:(st?1:(td.length>4&&lastG<td[4])?.1:(td.length>1&&lastG<td[1])?.35:1);
+    const back=p.ret||(p.ro&&p.ro[0]===1)||Object.keys(p.pr||{}).length>0; // in tonight's lineup or priced: he plays
+    // back from a long absence (Curry, Dec 7: one 6-minute game in the window): minutes and rates from his season instead
+    const ret=back&&!!sa&&sa[0]>=5&&!!(p.ret||(td.length>4&&lastG<td[4]));if(ret)mExp=.9*sa[1];
+    const act=!gs.length?0:(st||back?1:(td.length>4&&lastG<td[4])?.1:(td.length>1&&lastG<td[1])?.35:1);
     const minL10=gs.reduce((s,x)=>s+x[3],0);
     const rate={};['pts','reb','ast'].forEach(k=>{const idx={pts:4,reb:5,ast:6}[k];
       const rr=minL10?gs.reduce((s,x)=>s+x[idx],0)/minL10:prior[k];
-      let r=sa?(sa[0]>=5?.65*(sv_(sa,k)/sa[1])+.35*rr:.4*(sv_(sa,k)/sa[1])+.6*rr):rr;
+      let r=ret?sv_(sa,k)/sa[1]:sa?(sa[0]>=5?.65*(sv_(sa,k)/sa[1])+.35*rr:.4*(sv_(sa,k)/sa[1])+.6*rr):rr;
       const Mt=(sa?sa[0]*sa[1]:0)+minL10,K=80;rate[k]=(r*Mt+prior[k]*K)/(Mt+K)});
-    return {p,G,g,tm,to,gs,L5,sa,mL5,mS,mExp,st,out,w,act,rate}});
+    return {p,G,g,tm,to,gs,L5,sa,mL5,mS,mExp,st,out,w,act,ret,rate}});
   // ---- Role tonight (starter / bench). Lineup data (players[].ro = [1|0, 'confirmed'|'expected']) wins; otherwise each
   // team's top five by expected minutes. Starts history: box-score rows carry g[7] = 1 started / 0 bench when the data has it.
   const prev=new Date(Date.parse(d.date+'T12:00:00Z')-864e5).toISOString().slice(0,10),B2B={},byT={};
@@ -110,7 +113,7 @@ function model(d){
     const oR=to.rebA?cl(1+.5*(to.rebA/lg.reb-1),.93,1.07):1,oA=to.astA?cl(1+.5*(to.astA/lg.ast-1),.93,1.07):1;
     const fP=t.av.pts?cl(tP/t.av.pts,.9,1.15):1,fR=t.av.reb?cl(t.b.reb*Math.min(t.sB,1.1)*oR*pace/t.av.reb,.9,1.15):1,fA=t.av.ast?cl(t.b.ast*Math.min(t.sB,1.1)*oA*pace/t.av.ast,.9,1.15):1;
     const m=o.mAdj,mu={pts:o.rate.pts*m*fP,reb:o.rate.reb*m*fR,ast:o.rate.ast*m*fA};
-    return {...p,opp:G.opp,home:G.home,game:g.id,gt:g.t,mExp:m,mRaw:o.mExp,fill:o.fill||null,repl:o.repl||null,mL5:o.mL5,mS:o.mS,out:o.out,st:o.st,act:o.act,role:o.role,rsrc:o.rsrc,b2b:o.b2b,sS:o.sS,sN:o.sN,newS:o.newS,toB:o.toB,mBase:o.mBase,fP,fR,fA,pace,env,tP,mu0:mu,_gs:gs,_L5:L5,_sa:sa}});
+    return {...p,opp:G.opp,home:G.home,game:g.id,gt:g.t,mExp:m,mRaw:o.mExp,fill:o.fill||null,repl:o.repl||null,mL5:o.mL5,mS:o.mS,out:o.out,st:o.st,act:o.act,role:o.role,rsrc:o.rsrc,b2b:o.b2b,sS:o.sS,sN:o.sN,newS:o.newS,toB:o.toB,mBase:o.mBase,ret:o.ret,fP,fR,fA,pace,env,tP,mu0:mu,_gs:gs,_L5:L5,_sa:sa}});
   // per-stat calibration: scale projections so the average model over-chance matches the books' across tonight's lines
   const C={};
   ['pts','reb','ast','ra'].forEach(k=>{const a=Q.filter(q=>!q.out&&q.pr&&q.pr[k]);if(a.length<15){C[k]=1;return}
