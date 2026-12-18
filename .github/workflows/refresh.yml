@@ -7,7 +7,7 @@ on:
     # 15:00 UTC = 10:00 AM Eastern (standard time): early build so afternoon games (1 PM weekend and holiday starts) get a pre-game board.
     - cron: '0 15 * * *'
     # 22:00 UTC = 5:00 PM Eastern (standard time): evening refresh. Rebuilds NHL (confirmed lines, goalies and props for the 7 PM
-    # games; games already started keep their pre-game snapshot) and refreshes NBA lineups + injuries. Moved from 5:30 PM on Dec 7:
+    # games; games already started keep their pre-game snapshot). Moved from 5:30 PM on Dec 7:
     # that run started 58 minutes late and landed at 6:28 PM, and the 1:30 PM run landed at 3:00 PM.
     - cron: '0 22 * * *'
   workflow_dispatch:
@@ -16,11 +16,11 @@ on:
         description: 'Slate date YYYY-MM-DD (leave blank for today, Eastern time)'
         required: false
       mode:
-        description: 'full = rebuild NHL + NBA; nba-lineups = evening refresh: NHL rebuild plus tonight''s NBA lineups and injuries'
+        description: 'full = grade and build the NHL slate; evening = evening NHL rebuild only'
         required: false
         default: 'full'
         type: choice
-        options: [full, nba-lineups]
+        options: [full, evening]
 
 permissions:
   contents: write
@@ -39,37 +39,22 @@ jobs:
         with:
           node-version: 20
       - name: Grade finished slates
-        if: github.event.schedule != '0 22 * * *' && github.event.inputs.mode != 'nba-lineups'
+        if: github.event.schedule != '0 22 * * *' && github.event.inputs.mode != 'evening'
         continue-on-error: true
         run: node scripts/grade.mjs
       - name: Build today's slate
-        if: github.event.schedule != '0 22 * * *' && github.event.inputs.mode != 'nba-lineups'
+        if: github.event.schedule != '0 22 * * *' && github.event.inputs.mode != 'evening'
         run: node scripts/fetch.mjs
-        env:
-          BDL_KEY: ${{ secrets.BDL_KEY }}
-          SLATE_DATE: ${{ github.event.inputs.date }}
-      - name: Build today's NBA slate
-        if: github.event.schedule != '0 22 * * *' && github.event.inputs.mode != 'nba-lineups'
-        continue-on-error: true
-        run: node scripts/nba.mjs
         env:
           BDL_KEY: ${{ secrets.BDL_KEY }}
           SLATE_DATE: ${{ github.event.inputs.date }}
       - name: Evening NHL rebuild
-        if: github.event.schedule == '0 22 * * *' || github.event.inputs.mode == 'nba-lineups'
+        if: github.event.schedule == '0 22 * * *' || github.event.inputs.mode == 'evening'
         continue-on-error: true
         run: node scripts/fetch.mjs
         env:
           BDL_KEY: ${{ secrets.BDL_KEY }}
           SLATE_DATE: ${{ github.event.inputs.date }}
-      - name: Refresh tonight's NBA lineups and injuries
-        if: github.event.schedule == '0 22 * * *' || github.event.inputs.mode == 'nba-lineups'
-        continue-on-error: true
-        run: node scripts/nba.mjs
-        env:
-          BDL_KEY: ${{ secrets.BDL_KEY }}
-          SLATE_DATE: ${{ github.event.inputs.date }}
-          NBA_REFRESH: '1'
       - name: Save to the repo
         run: |
           git config user.name "nhl-props-bot"
