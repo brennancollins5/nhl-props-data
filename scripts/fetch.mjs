@@ -36,7 +36,8 @@ const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const games = (await bdl('/games?dates[]=' + D + '&per_page=100')).data; L('games ' + games.length);
 const abs = [...new Set(games.flatMap(g => [g.home_team.tricode, g.away_team.tricode]))];
 const stand = (await J('https://api-web.nhle.com/v1/standings/now')).standings;
-const summ = (await J('https://api.nhle.com/stats/rest/en/team/summary?cayenneExp=seasonId=' + SS + '%20and%20gameTypeId=2')).data;
+// Dec 18: the NHL stats API now rejects 'seasonId=X'; it wants the range form plus the same paging and sort settings NHL.com sends
+const summ = (await J('https://api.nhle.com/stats/rest/en/team/summary?isAggregate=false&isGame=false&sort=' + encodeURIComponent('[{"property":"teamId","direction":"ASC"}]') + '&start=0&limit=50&cayenneExp=' + encodeURIComponent('gameTypeId=2 and seasonId<=' + SS + ' and seasonId>=' + SS))).data;
 const T = {}; let lgG = 0, lgGP = 0, lgS = 0, lgSN = 0;
 summ.forEach(s => { lgG += s.goalsFor; lgGP += s.gamesPlayed; lgS += s.shotsForPerGame * s.gamesPlayed; lgSN += s.gamesPlayed; });
 const lg = { gpg: lgG / lgGP, spg: lgS / lgSN };
